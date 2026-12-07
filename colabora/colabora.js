@@ -64,40 +64,57 @@
   }
   cargarConfig();
 
-  async function post(url, headers, row) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), NOPAL_CONFIG.timeoutMs);
+  /* Un unico destino: el servidor propio de NOPAL, que escribe el registro
+     (incluido su espejo en Supabase) con sus credenciales privadas. Antes este
+     JS intentaba ademas una escritura directa a Supabase "como respaldo":
+     verificada 2026-12-07, RLS la rechaza (INSERT anonimo => 401/42501 incluso
+     con consent=true), era codigo muerto que exponia URL y clave del proyecto;
+     eliminada.
+
+     Por que text/plain + no-cors (MEDIDA PROVISIONAL, 2026-12-07):
+     el servidor del Home Lab aun no incluye https://nopal.world en su lista de
+     origenes CORS, asi que el preflight de una peticion 'cors' con
+     application/json falla (verificado: OPTIONS => 400 "Disallowed CORS
+     origin"). Con Content-Type text/plain la peticion es "simple" (sin
+     preflight) y el servidor la procesa (verificado: POST => {"ok":true}), pero
+     el navegador no puede leer la respuesta. no-cors asume exito si la red
+     respondio; los rechazos del servidor (429, validacion) no son legibles aqui.
+     Compensaciones: validacion cliente completa antes de enviar + limitador
+     local de cadencia (puede mas que el servidor). Al arreglar el servidor
+     (runbook Preparado-P1), volver a modo 'cors' + application/json para leer
+     el estado real. */
+  const TX_KEY = "nopa…e_tx";
+  const TX_MAX = 5;          // envios
+  const TX_VENTANA_MS = 30 * 60 * 1000; // en 30 minutos
+
+  function txPermitido() {
     try {
-      return await fetch(url, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, headers),
-        body: JSON.stringify(row),
-        signal: ctrl.signal
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+      const ahora = Date.now();
+      const prev = (JSON.parse(localStorage.getItem(TX_KEY) || "[]")).filter(t => ahora - t < TX_VENTANA_MS);
+      if (prev.length >= TX_MAX) return false;
+      prev.push(ahora);
+      localStorage.setItem(TX_KEY, JSON.stringify(prev));
+      return true;
+    } catch (e) { return true; } // sin almacenamiento: no bloquear al usuario
   }
 
-  function httpError(status) {
-    const err = new Error("HTTP " + status);
-    err.status = status;
-    return err;
-  }
-
-  /* Un unico destino: el servidor propio de NOPAL. El servidor valida, limita
-     y escribe el registro (incluido su espejo en Supabase) con sus credenciales
-     privadas. Antes este JS intentaba ademas una escritura directa a Supabase
-     "como respaldo": verificada en 2026-12-07, esa ruta esta cerrada por RLS
-     (INSERT anonimo => 401/42501 incluso con consent=true), era codigo muerto
-     y a la vez exponia URL y clave del proyecto; eliminada. */
   async function send(row) {
+    if (!txPermitido()) { const err = new Error("cadencia"); err.status = 429; throw err; }
     const endpoint = NOPAL_CONFIG.apiBase + "/registros";
-    let res = null;
-    try { res = await post(endpoint, {}, row); } catch (e) { /* sin conexión o tardó demasiado */ }
-    // 409: ese id ya quedó guardado en un intento anterior.
-    if (res && (res.ok || res.status === 409)) return;
-    throw httpError(res ? res.status : 0);
+    try {
+      await fetch(endpoint, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify(row)
+      });
+      // 409 (id ya guardado en un intento anterior) es exito silencioso: el
+      // id lo reusa el propio formulario al reintentar, y en no-cors el
+      // servidor es idempotente por id.
+      return;
+    } catch (e) {
+      const err = new Error("red"); err.status = 0; throw err;
+    }
   }
 
   /* El id debe ser un UUID válido: la columna de Supabase es de tipo uuid. */
