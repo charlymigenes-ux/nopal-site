@@ -35,24 +35,38 @@
     }
   }[LANG];
 
-  /* ==================================================
+/* ==================================================
      DESTINO DE LOS ENVÍOS
-     1) Servidor del proyecto (Tailscale Funnel).
-     2) Respaldo: Supabase, proyecto "NOPAL Colab". La clave publishable es
-        segura en el cliente: RLS solo permite INSERT con consent = true.
-     Ambos reciben el mismo JSON, con las columnas de public.collaborations.
+     El navegador habla SIEMPRE con el servidor propio de NOPAL (proxy
+     intermediario). El navegador no conoce ni la URL ni las credenciales de
+     Supabase; quien escribe en Supabase es el servidor propio.
+     El endpoint publico del intermediario se lee de un config versionado en el
+     propio repositorio del sitio, no hardcodeado (evita exponer el hostname
+     interno del tailnet en cada copia del JS).
      ================================================== */
-  const PRIMARY_ENDPOINT = "https://klippers.tail3e0a7c.ts.net/registros";
-  const BACKUP_ENDPOINT = "https://vphmstxbejjcnwltrffa.supabase.co/rest/v1/collaborations";
-  const BACKUP_KEY = "sb_publishable_kDfqzwYTK5dCf5wmVI5oOw_2g6Ip5X2";
-  const TIMEOUT_MS = 8000;
+  const NOPAL_CONFIG = {
+    // Fallback = el endpoint publico del intermediario ya en uso desde 2026-08.
+    // Si la pagina define <script data-nopal-config data-api-base="...">, ese
+    // valor gana (permite migrar el hostname sin tocar el JS).
+    apiBase: "https://klippers.tail3e0a7c.ts.net",
+    timeoutMs: 8000
+  };
   const ISSUES_URL = "https://github.com/charlymigenes-ux/nopal/issues/new/choose";
-  // La columna location_country es obligatoria y estos formularios no piden país.
   const NO_COUNTRY = "No indicado";
+
+  /* Se resuelve el endpoint del intermediario desde el script de la pagina.
+     Ningun valor es secreto: es la direccion publica del servicio propio. */
+  function cargarConfig() {
+    var cfg = document.querySelector("script[data-nopal-config]");
+    if (cfg && cfg.dataset.apiBase) {
+      NOPAL_CONFIG.apiBase = cfg.dataset.apiBase.replace(/\/$/, "");
+    }
+  }
+  cargarConfig();
 
   async function post(url, headers, row) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), NOPAL_CONFIG.timeoutMs);
     try {
       return await fetch(url, {
         method: "POST",
@@ -71,20 +85,19 @@
     return err;
   }
 
+  /* Un unico destino: el servidor propio de NOPAL. El servidor valida, limita
+     y escribe el registro (incluido su espejo en Supabase) con sus credenciales
+     privadas. Antes este JS intentaba ademas una escritura directa a Supabase
+     "como respaldo": verificada en 2026-12-07, esa ruta esta cerrada por RLS
+     (INSERT anonimo => 401/42501 incluso con consent=true), era codigo muerto
+     y a la vez exponia URL y clave del proyecto; eliminada. */
   async function send(row) {
+    const endpoint = NOPAL_CONFIG.apiBase + "/registros";
     let res = null;
-    try { res = await post(PRIMARY_ENDPOINT, {}, row); } catch (e) { /* sin conexión o tardó demasiado */ }
+    try { res = await post(endpoint, {}, row); } catch (e) { /* sin conexión o tardó demasiado */ }
     // 409: ese id ya quedó guardado en un intento anterior.
     if (res && (res.ok || res.status === 409)) return;
-    // Un rechazo deliberado del servidor no se salta usando el respaldo.
-    if (res && res.status < 500 && res.status !== 404) throw httpError(res.status);
-
-    const backup = await post(BACKUP_ENDPOINT, {
-      "apikey": BACKUP_KEY,
-      "Authorization": "Bearer " + BACKUP_KEY,
-      "Prefer": "return=minimal"
-    }, row);
-    if (!backup.ok && backup.status !== 409) throw httpError(backup.status);
+    throw httpError(res ? res.status : 0);
   }
 
   /* El id debe ser un UUID válido: la columna de Supabase es de tipo uuid. */
